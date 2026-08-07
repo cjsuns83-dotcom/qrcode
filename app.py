@@ -5,11 +5,12 @@ from __future__ import annotations
 import io
 import re
 import zipfile
+from pathlib import Path
 from urllib.parse import urlparse
 
 import qrcode
 import streamlit as st
-from PIL import Image, ImageColor
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
 from qrcode.image.styledpil import StyledPilImage
 from qrcode.image.styles.colormasks import SolidFillColorMask
@@ -21,6 +22,15 @@ from qrcode.image.styles.moduledrawers.pil import (
     SquareModuleDrawer,
     VerticalBarsDrawer,
 )
+
+FONT_CANDIDATES = [
+    Path(r"C:\Windows\Fonts\malgunbd.ttf"),
+    Path(r"C:\Windows\Fonts\malgun.ttf"),
+    Path(r"C:\Windows\Fonts\arialbd.ttf"),
+    Path(r"C:\Windows\Fonts\arial.ttf"),
+    Path("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
+    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+]
 
 ERROR_LEVELS = {
     "L (~7%)": ERROR_CORRECT_L,
@@ -70,6 +80,70 @@ def parse_urls(text: str) -> list[str]:
     return urls
 
 
+def load_font(size: int) -> ImageFont.ImageFont:
+    for path in FONT_CANDIDATES:
+        if path.exists():
+            try:
+                return ImageFont.truetype(str(path), size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def overlay_center_text(
+    img: Image.Image,
+    text: str,
+    *,
+    text_color: str,
+    badge_color: str,
+    cover_ratio: float,
+) -> Image.Image:
+    """Draw short text on a badge in the QR center."""
+    text = text.strip()
+    if not text:
+        return img
+
+    image = img.copy()
+    draw = ImageDraw.Draw(image)
+    width, height = image.size
+    max_w = int(width * cover_ratio)
+    max_h = int(height * cover_ratio)
+
+    font_size = max(12, int(min(max_w, max_h) * 0.45))
+    font = load_font(font_size)
+    padding = max(6, font_size // 4)
+
+    while font_size > 10:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        text_w = bbox[2] - bbox[0]
+        text_h = bbox[3] - bbox[1]
+        if text_w + padding * 2 <= max_w and text_h + padding * 2 <= max_h:
+            break
+        font_size -= 2
+        font = load_font(font_size)
+
+    bbox = draw.textbbox((0, 0), text, font=font)
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+    box_w = text_w + padding * 2
+    box_h = text_h + padding * 2
+    left = (width - box_w) // 2
+    top = (height - box_h) // 2
+    right = left + box_w
+    bottom = top + box_h
+    radius = max(4, font_size // 3)
+
+    draw.rounded_rectangle(
+        (left, top, right, bottom),
+        radius=radius,
+        fill=ImageColor.getrgb(badge_color)[:3],
+    )
+    text_x = left + padding - bbox[0]
+    text_y = top + padding - bbox[1]
+    draw.text((text_x, text_y), text, font=font, fill=ImageColor.getrgb(text_color)[:3])
+    return image
+
+
 def make_qr(
     data: str,
     *,
@@ -79,6 +153,10 @@ def make_qr(
     fill_color: str,
     back_color: str,
     module_style: str,
+    center_text: str = "",
+    center_text_color: str = "#111111",
+    center_badge_color: str = "#FFFFFF",
+    center_cover_ratio: float = 0.28,
 ) -> Image.Image:
     qr = qrcode.QRCode(
         version=None,
@@ -97,8 +175,17 @@ def make_qr(
         image_factory=StyledPilImage,
         module_drawer=drawer_cls(),
         color_mask=SolidFillColorMask(back_color=back, front_color=front),
-    )
-    return img.convert("RGB")
+    ).convert("RGB")
+
+    if center_text.strip():
+        img = overlay_center_text(
+            img,
+            center_text,
+            text_color=center_text_color,
+            badge_color=center_badge_color,
+            cover_ratio=center_cover_ratio,
+        )
+    return img
 
 
 def safe_filename(url: str, index: int) -> str:
@@ -145,9 +232,33 @@ with st.sidebar:
     )
     box_size = st.slider("크기 (box size)", 4, 20, 10)
     border = st.slider("여백 (border)", 1, 8, 2)
-    error_label = st.selectbox("오류 복원 레벨", list(ERROR_LEVELS.keys()), index=1)
+    error_label = st.selectbox(
+        "오류 복원 레벨",
+        list(ERROR_LEVELS.keys()),
+        index=3,
+        help="가운데 글자를 넣을 때는 H(~30%)를 권장합니다.",
+    )
     fill_color = st.color_picker("전경색", "#111111")
     back_color = st.color_picker("배경색", "#FFFFFF")
+
+    st.subheader("가운데 글자")
+    center_text = st.text_input(
+        "표시할 단어",
+        value="",
+        max_chars=20,
+        placeholder="예: SALE, 이벤트",
+        help="짧게 입력하세요. 길수록 인식이 어려워질 수 있습니다.",
+    )
+    center_text_color = st.color_picker("글자색", "#111111")
+    center_badge_color = st.color_picker("글자 배경색", "#FFFFFF")
+    center_cover_ratio = st.slider(
+        "가운데 영역 크기",
+        min_value=0.15,
+        max_value=0.40,
+        value=0.28,
+        step=0.01,
+        help="QR 전체 대비 가운데 배지 최대 비율입니다.",
+    )
     show_url = st.checkbox("QR 아래 URL 표시", value=True)
 
 urls_text = st.text_area(
@@ -178,6 +289,9 @@ if generate:
             st.stop()
 
     level = ERROR_LEVELS[error_label]
+    if center_text.strip() and level != ERROR_CORRECT_H:
+        st.info("가운데 글자 사용 시 오류 복원 레벨을 H로 올리면 인식이 더 안정적입니다.")
+
     results: list[tuple[str, str, Image.Image]] = []
 
     progress = st.progress(0, text="QR 생성 중...")
@@ -190,6 +304,10 @@ if generate:
             fill_color=fill_color,
             back_color=back_color,
             module_style=module_style,
+            center_text=center_text,
+            center_text_color=center_text_color,
+            center_badge_color=center_badge_color,
+            center_cover_ratio=center_cover_ratio,
         )
         filename = safe_filename(url, i + 1)
         results.append((url, filename, img))
